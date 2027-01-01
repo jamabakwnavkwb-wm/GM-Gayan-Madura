@@ -112,12 +112,20 @@ const msgRetryCounterCache = createSimpleCache(500);
 const GROUP_META_CACHE = new Map(); // jid -> { data, ts }
 const GROUP_META_TTL_MS = 5 * 60 * 1000;
 
+function withTimeout(promise, ms, label = "timeout") {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} (${ms}ms)`)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
 async function getCachedGroupMetadata(jid) {
   const hit = GROUP_META_CACHE.get(jid);
   if (hit && Date.now() - hit.ts < GROUP_META_TTL_MS) return hit.data;
-  if (!currentSock) return undefined;
+  if (!currentSock || !jid) return hit?.data;
   try {
-    const meta = await currentSock.groupMetadata(jid);
+    const meta = await withTimeout(currentSock.groupMetadata(jid), 8000, "groupMetadata timeout");
     if (meta) {
       GROUP_META_CACHE.set(jid, { data: meta, ts: Date.now() });
       if (GROUP_META_CACHE.size > 30) {
@@ -426,20 +434,28 @@ function getMessageText(msg) {
 }
 
 function getQuotedInfo(msg) {
-  const ctx = msg.message?.extendedTextMessage?.contextInfo;
-  if (!ctx?.quotedMessage) return null;
+  const m = unwrapMessageContent(msg?.message) || msg?.message;
+  const ctx =
+    m?.extendedTextMessage?.contextInfo ||
+    m?.imageMessage?.contextInfo ||
+    m?.videoMessage?.contextInfo ||
+    m?.audioMessage?.contextInfo ||
+    m?.documentMessage?.contextInfo ||
+    msg?.message?.extendedTextMessage?.contextInfo ||
+    msg?.message?.ephemeralMessage?.message?.extendedTextMessage?.contextInfo;
+  if (!ctx?.quotedMessage && !ctx?.stanzaId) return null;
   return {
-    message: ctx.quotedMessage,
-    stanzaId: ctx.stanzaId,
-    participant: ctx.participant,
+    message: ctx.quotedMessage || null,
+    stanzaId: ctx.stanzaId || "",
+    participant: ctx.participant || "",
   };
 }
 
 function unwrapViewOnceMessage(messageObj) {
   if (!messageObj) return null;
-  // Unwrap nested ephemeral / viewOnce wrappers
+  // Unwrap nested ephemeral / deviceSent / viewOnce / associated wrappers
   let inner = messageObj;
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     if (inner?.viewOnceMessage?.message) {
       inner = inner.viewOnceMessage.message;
     } else if (inner?.viewOnceMessageV2?.message) {
@@ -448,6 +464,12 @@ function unwrapViewOnceMessage(messageObj) {
       inner = inner.viewOnceMessageV2Extension.message;
     } else if (inner?.ephemeralMessage?.message) {
       inner = inner.ephemeralMessage.message;
+    } else if (inner?.deviceSentMessage?.message) {
+      inner = inner.deviceSentMessage.message;
+    } else if (inner?.documentWithCaptionMessage?.message) {
+      inner = inner.documentWithCaptionMessage.message;
+    } else if (inner?.associatedChildMessage?.message) {
+      inner = inner.associatedChildMessage.message;
     } else {
       break;
     }
@@ -460,6 +482,9 @@ function unwrapViewOnceMessage(messageObj) {
   }
   if (inner?.audioMessage) {
     return { type: "audio", content: inner.audioMessage, wrapped: { audioMessage: inner.audioMessage } };
+  }
+  if (inner?.ptvMessage) {
+    return { type: "video", content: inner.ptvMessage, wrapped: { videoMessage: inner.ptvMessage } };
   }
   return null;
 }
@@ -1449,9 +1474,24 @@ async function startBot() {
 
   // Use ev.process so saveCreds is awaited cleanly before reconnect
   sock.ev.process(async (events) => {
+    // Ignore stale events from a previously closed/restarted socket
+    if (sock !== currentSock) return;
+
     // 1. Credentials update
     if (events["creds.update"]) {
-      await saveCreds();
+      try { await saveCreds(); } catch (err) {
+        console.error("[CREDS ERROR]", err?.message || err);
+      }
+    }
+
+    // Keep group metadata cache fresh
+    if (events["groups.update"]) {
+      for (const u of events["groups.update"]) {
+        if (u?.id) GROUP_META_CACHE.delete(u.id);
+      }
+    }
+    if (events["group-participants.update"]?.id) {
+      GROUP_META_CACHE.delete(events["group-participants.update"].id);
     }
 
     // 2. Connection updates
@@ -1536,14 +1576,6 @@ async function startBot() {
         }, 15000);
 
         lastWsActivity = Date.now();
-    if (events["groups.update"]) {
-      for (const u of events["groups.update"]) {
-        if (u?.id) GROUP_META_CACHE.delete(u.id);
-      }
-    }
-    if (events["group-participants.update"]?.id) {
-      GROUP_META_CACHE.delete(events["group-participants.update"].id);
-    }
         failedPresenceCount = 0;
         reconnectAttempts = 0;
         if (lastRestartChat) {
@@ -1816,7 +1848,10 @@ async function startBot() {
               );
               continue;
             }
-            const mediaInfo = unwrapViewOnceMessage(quoted.message);
+            const storedOriginal = quoted.stanzaId ? MESSAGE_STORE.get(quoted.stanzaId) : null;
+            const mediaInfo =
+              unwrapViewOnceMessage(quoted.message) ||
+              unwrapViewOnceMessage(storedOriginal?.message);
             if (!mediaInfo) {
               await sendReply(
                 sock,
@@ -1840,54 +1875,79 @@ async function startBot() {
               const fakeMsg = {
                 key: {
                   remoteJid,
-                  id: quoted.stanzaId,
-                  participant: quoted.participant,
+                  id: quoted.stanzaId || storedOriginal?.key?.id || msg.key.id,
+                  participant: quoted.participant || storedOriginal?.key?.participant || undefined,
                 },
                 message: mediaInfo.wrapped,
               };
-              const buffer = await downloadMediaMessage(
-                fakeMsg,
-                "buffer",
-                {},
-                { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
-              );
+
+              let buffer;
+              try {
+                // First try direct download with 20s timeout (fast, never hangs)
+                buffer = await withTimeout(
+                  downloadMediaMessage(fakeMsg, "buffer", {}, { logger: pino({ level: "silent" }) }),
+                  20000,
+                  "VV2 download timeout"
+                );
+              } catch (firstErr) {
+                // Fallback: try once with reuploadRequest and 20s timeout
+                buffer = await withTimeout(
+                  downloadMediaMessage(
+                    fakeMsg,
+                    "buffer",
+                    {},
+                    { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
+                  ),
+                  20000,
+                  "VV2 reupload timeout"
+                );
+              }
+
+              if (!buffer || buffer.length === 0) {
+                throw new Error("Empty media buffer");
+              }
+
               const caption = mediaInfo.content?.caption || "";
               const sendOpts = mode === "public" ? { quoted: msg } : {};
               let sent;
 
-              if (mediaInfo.type === "image") {
-                sent = await sock.sendMessage(
-                  targetJid,
-                  { image: buffer, caption: caption || (mode === "private" ? `🔓 *${BOT_NAME} VV2 Image*` : "") },
-                  sendOpts
-                );
-              } else if (mediaInfo.type === "video") {
-                sent = await sock.sendMessage(
-                  targetJid,
-                  { video: buffer, caption: caption || (mode === "private" ? `🔓 *${BOT_NAME} VV2 Video*` : "") },
-                  sendOpts
-                );
-              } else if (mediaInfo.type === "audio") {
-                sent = await sock.sendMessage(
-                  targetJid,
-                  {
-                    audio: buffer,
-                    mimetype: mediaInfo.content?.mimetype || "audio/ogg; codecs=opus",
-                    ptt: Boolean(mediaInfo.content?.ptt ?? true),
-                  },
-                  sendOpts
-                );
-              }
-              trackSentMessage(sent);
-              // Confirm briefly when sent privately from another chat
+              await enqueueChatSend(targetJid, async () => {
+                if (mediaInfo.type === "image") {
+                  sent = await sock.sendMessage(
+                    targetJid,
+                    { image: buffer, caption: caption || (mode === "private" ? `🔓 *${BOT_NAME} VV2 Image*` : "") },
+                    sendOpts
+                  );
+                } else if (mediaInfo.type === "video") {
+                  sent = await sock.sendMessage(
+                    targetJid,
+                    { video: buffer, caption: caption || (mode === "private" ? `🔓 *${BOT_NAME} VV2 Video*` : "") },
+                    sendOpts
+                  );
+                } else if (mediaInfo.type === "audio") {
+                  sent = await sock.sendMessage(
+                    targetJid,
+                    {
+                      audio: buffer,
+                      mimetype: mediaInfo.content?.mimetype || "audio/ogg; codecs=opus",
+                      ptt: Boolean(mediaInfo.content?.ptt ?? true),
+                    },
+                    sendOpts
+                  );
+                }
+                trackSentMessage(sent);
+              });
+
               if (mode === "private" && targetJid !== remoteJid) {
                 await sendReply(sock, msg, "✅ *VV2* ඔබේ Inbox එකට යැව්වා!");
               }
             } catch (err) {
+              console.error("[VV2 ERROR]", err?.message || err);
               await sendReply(
                 sock,
                 msg,
-                `❌ Media download කරන්න බැරි වුණා: ${err?.message || err}`
+                `❌ Media download කරන්න බැරි වුණා: ${err?.message || err}
+_(One-time media එක expired නම් හෝ phone එකෙන් දැනටමත් delete වෙලා නම් download කරන්න බැහැ.)_`
               );
             }
             continue;
@@ -2082,22 +2142,23 @@ async function startBot() {
               msg,
               `🔄 *${BOT_NAME} Restart වෙමින් පවතී...*\nතත්පර කිහිපයකින් නැවත සම්බන්ධ වේ!`
             );
+            // Allow the confirmation message to flush cleanly before recycling socket
+            await new Promise((r) => setTimeout(r, 500));
             if (presenceTimer) {
               clearInterval(presenceTimer);
               presenceTimer = null;
             }
             GROUP_META_CACHE.clear();
             PENDING_STATE.clear();
-            START_TIME_SAFE_RESET: {
-              // Keep container alive — gracefully recycle socket and reconnect
-              try {
-                sock.end?.(undefined);
-              } catch {}
-              currentSock = null;
-              isConnected = false;
-              socketReadyForPair = false;
-              scheduleReconnect(1500, "owner_restart_cmd");
-            }
+            const oldSock = currentSock;
+            currentSock = null;
+            isConnected = false;
+            socketReadyForPair = false;
+            isStartingBot = false;
+            try { oldSock?.ev?.removeAllListeners?.(); } catch {}
+            try { oldSock?.ws?.close?.(); } catch {}
+            try { oldSock?.end?.(undefined); } catch {}
+            scheduleReconnect(1800, "owner_restart_cmd");
             continue;
           }
 
