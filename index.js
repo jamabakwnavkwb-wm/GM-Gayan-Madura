@@ -520,8 +520,8 @@ async function safeReact(sock, msg, emoji) {
         },
       });
       trackSentMessage(sent);
-      // Small spacing prevents concurrent Signal ratchet corruption on bursts
-      await new Promise((r) => setTimeout(r, 250));
+      // Spacing prevents concurrent Signal/SenderKey ratchet corruption in groups & DMs
+      await new Promise((r) => setTimeout(r, 450));
     });
   } catch (err) {
     console.error("[REACT] Error:", err.message);
@@ -534,12 +534,26 @@ async function sendReply(sock, msg, text) {
   return enqueueChatSend(jid, async () => {
     try {
       const sent = await sock.sendMessage(jid, { text }, { quoted: msg });
-      trackSentMessage(sent);
+      if (sent?.key?.id && !sent.message) {
+        trackSentMessage({ ...sent, message: { extendedTextMessage: { text } } });
+      } else {
+        trackSentMessage(sent);
+      }
+      if (jid.endsWith("@g.us")) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
       return sent;
     } catch (err) {
       try {
         const sent = await sock.sendMessage(jid, { text });
-        trackSentMessage(sent);
+        if (sent?.key?.id && !sent.message) {
+          trackSentMessage({ ...sent, message: { conversation: text } });
+        } else {
+          trackSentMessage(sent);
+        }
+        if (jid.endsWith("@g.us")) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
         return sent;
       } catch (e2) {
         console.error("[SEND] Error:", e2.message);
@@ -1456,6 +1470,8 @@ async function startBot() {
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 60000,
     keepAliveIntervalMs: 30000,
+    retryRequestDelayMs: 500,
+    maxMsgRetryCount: 5,
     msgRetryCounterCache,
     shouldIgnoreJid: (jid) => {
       const s = String(jid || "");
