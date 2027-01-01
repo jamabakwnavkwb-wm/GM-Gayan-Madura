@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: gm-gaiya-whatsapp-bot
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_NUMBER
+        value: "94764802314"
+      - key: DATABASE_URL
+        value: "file:./config.json"
+      - key: SESSION_SECRET
+        value: "f9afcc690a39391a46578b6f195c933add96cbadf8365b4b"
+      - key: TZ
+        value: Asia/Colombo

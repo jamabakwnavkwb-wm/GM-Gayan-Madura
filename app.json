@@ -1,0 +1,33 @@
+{
+  "name": "GM GAIYA WhatsApp Bot",
+  "description": "GM GAIYA 24/7 WhatsApp Bot (Node.js / Baileys) with Pair Code Web UI for hosting.jchege.tech",
+  "keywords": [
+    "whatsapp",
+    "whatsapp-bot",
+    "baileys",
+    "gm-gaiya",
+    "nodejs"
+  ],
+  "env": {
+    "BOT_NUMBER": {
+      "description": "WhatsApp phone number without + (e.g. 94764802314). Change anytime in Environment or pair any number via Web UI.",
+      "value": "94764802314",
+      "required": false
+    },
+    "DATABASE_URL": {
+      "description": "Database URL or local atomic JSON storage path.",
+      "value": "file:./config.json",
+      "required": false
+    },
+    "SESSION_SECRET": {
+      "description": "Secret key used to protect session configuration.",
+      "value": "f9afcc690a39391a46578b6f195c933add96cbadf8365b4b",
+      "required": false
+    },
+    "TZ": {
+      "description": "Timezone for the bot",
+      "value": "Asia/Colombo",
+      "required": false
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "gm-gaiya-whatsapp-bot",
+  "version": "3.0.0",
+  "description": "GM GAIYA v3.0.0 WhatsApp & WA Business Bot (Android/iOS/PC) optimized for bot-hosting.net",
+  "main": "index.js",
+  "type": "module",
+  "private": true,
+  "author": "GM GAIYA (+94764802314)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node --max-old-space-size=220 index.js",
+    "bot": "node --max-old-space-size=220 index.js",
+    "check": "node --check index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.5.0"
+  },
+  "overrides": {
+    "libsignal": "6.0.0"
+  }
+}
