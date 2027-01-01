@@ -531,9 +531,13 @@ async function safeReact(sock, msg, emoji) {
 async function sendReply(sock, msg, text) {
   const jid = msg?.key?.remoteJid;
   if (!jid) return;
+  const hasLid =
+    String(msg?.key?.remoteJid || "").endsWith("@lid") ||
+    String(msg?.key?.participant || "").endsWith("@lid");
+  const sendOpts = hasLid ? {} : { quoted: msg };
   return enqueueChatSend(jid, async () => {
     try {
-      const sent = await sock.sendMessage(jid, { text }, { quoted: msg });
+      const sent = await sock.sendMessage(jid, { text }, sendOpts);
       if (sent?.key?.id && !sent.message) {
         trackSentMessage({ ...sent, message: { extendedTextMessage: { text } } });
       } else {
