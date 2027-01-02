@@ -166,13 +166,33 @@ async function getCachedGroupMetadata(jid) {
   }
 }
 
+async function pushUnavailable(sock) {
+  if (!sock || sock !== currentSock) return;
+  try {
+    const rawName = sock?.authState?.creds?.me?.name;
+    const attrs = { type: "unavailable" };
+    if (typeof rawName === "string" && rawName.trim()) {
+      attrs.name = rawName.replace(/@/g, "").trim();
+    }
+    if (typeof sock.sendNode === "function") {
+      await sock.sendNode({ tag: "presence", attrs });
+    } else {
+      await sock.sendPresenceUpdate("unavailable");
+    }
+  } catch {
+    try {
+      await sock.sendPresenceUpdate("unavailable");
+    } catch {}
+  }
+}
+
 let unavailableDebounceTimer = null;
-function scheduleUnavailable(delayMs = 8000) {
+function scheduleUnavailable(delayMs = 4000) {
   if (unavailableDebounceTimer) clearTimeout(unavailableDebounceTimer);
   unavailableDebounceTimer = setTimeout(() => {
     unavailableDebounceTimer = null;
     if (isConnected && currentSock) {
-      currentSock.sendPresenceUpdate("unavailable").catch(() => {});
+      pushUnavailable(currentSock).catch(() => {});
     }
   }, delayMs);
 }
@@ -198,7 +218,15 @@ function trackSentMessage(sentMsg) {
 
 function storeMessage(msg) {
   if (!msg?.key?.id || !msg?.message) return;
-  MESSAGE_STORE.set(msg.key.id, msg);
+  // Skip caching heavy sticker/GIF/media payloads in RAM to prevent OOM & slowdowns on bursts
+  const inner = unwrapMessageContent(msg.message);
+  if (
+    !msg.key.fromMe &&
+    (inner?.stickerMessage || inner?.videoMessage || inner?.imageMessage || inner?.audioMessage || inner?.ptvMessage)
+  ) {
+    return;
+  }
+  MESSAGE_STORE.set(msg.key.id, { key: msg.key, message: msg.message });
   if (MESSAGE_STORE.size > MAX_STORE_SIZE) {
     const first = MESSAGE_STORE.keys().next().value;
     MESSAGE_STORE.delete(first);
@@ -631,23 +659,59 @@ function enqueueChatSend(jid, task) {
   return next;
 }
 
-async function safeReact(sock, msg, emoji) {
+const PENDING_REACT_COUNTS = new Map();
+const MAX_PENDING_REACTS_PER_CHAT = 15;
+
+function safeReact(sock, msg, emoji) {
   try {
     if (!msg?.key?.id || !msg?.key?.remoteJid || BOT_SENT_IDS.has(msg.key.id)) return;
     const jid = msg.key.remoteJid;
-    await enqueueChatSend(jid, async () => {
-      const sent = await sock.sendMessage(jid, {
-        react: {
-          text: emoji,
-          key: msg.key,
-        },
-      });
-      trackSentMessage(sent);
-      // Spacing prevents concurrent Signal/SenderKey ratchet corruption in groups & DMs
-      await new Promise((r) => setTimeout(r, 450));
+    const curCount = PENDING_REACT_COUNTS.get(jid) || 0;
+    if (curCount >= MAX_PENDING_REACTS_PER_CHAT) return;
+    PENDING_REACT_COUNTS.set(jid, curCount + 1);
+
+    const reactKey = {
+      remoteJid: msg.key.remoteJid,
+      id: msg.key.id,
+      fromMe: Boolean(msg.key.fromMe),
+      ...(msg.key.participant ? { participant: msg.key.participant } : {}),
+    };
+
+    enqueueChatSend(jid, async () => {
+      try {
+        if (!isConnected || currentSock !== sock) return;
+        const sent = await withTimeout(
+          sock.sendMessage(jid, { react: { text: emoji, key: reactKey } }),
+          6000,
+          "react timeout"
+        );
+        // Ensure reaction payload is always cached in BOT_SENT_STORE for WhatsApp retry requests
+        if (sent?.key?.id && !sent.message) {
+          trackSentMessage({
+            ...sent,
+            message: {
+              reactionMessage: {
+                key: reactKey,
+                text: emoji,
+                senderTimestampMs: Date.now(),
+              },
+            },
+          });
+        } else {
+          trackSentMessage(sent);
+        }
+        // Slightly safer spacing in groups prevents SenderKey ratchet collisions on sticker/text bursts
+        await new Promise((r) => setTimeout(r, jid.endsWith("@g.us") ? 500 : 350));
+      } catch (err) {
+        console.error("[REACT] Error:", err?.message || err);
+      } finally {
+        const left = (PENDING_REACT_COUNTS.get(jid) || 1) - 1;
+        if (left <= 0) PENDING_REACT_COUNTS.delete(jid);
+        else PENDING_REACT_COUNTS.set(jid, left);
+      }
     });
   } catch (err) {
-    console.error("[REACT] Error:", err.message);
+    console.error("[REACT] Error:", err?.message || err);
   }
 }
 
@@ -1656,6 +1720,8 @@ async function startBot() {
       try { await saveCreds(); } catch (err) {
         console.error("[CREDS ERROR]", err?.message || err);
       }
+      // Workaround for Baileys partial creds.update emitting bare <presence/> (Active)
+      if (isConnected) scheduleUnavailable(1500);
     }
 
     // Keep group metadata cache fresh
@@ -1754,15 +1820,13 @@ async function startBot() {
         };
         tryAutoJoin();
 
-        // Push unavailable immediately, at 3s, and at 12s (post-handshake)
-        // so WhatsApp clears the initial "Active" state as fast as possible without spamming
-        try {
-          await sock.sendPresenceUpdate("unavailable");
-        } catch {}
-        for (const delayMs of [3000, 12000]) {
+        // Push explicit <presence type="unavailable"/> immediately and post-handshake
+        // so WhatsApp clears the initial "Active" state even before push name syncs
+        await pushUnavailable(sock);
+        for (const delayMs of [1500, 4000, 10000, 20000]) {
           setTimeout(() => {
             if (isConnected && currentSock === sock) {
-              sock.sendPresenceUpdate("unavailable").catch(() => {});
+              pushUnavailable(sock).catch(() => {});
             }
           }, delayMs);
         }
@@ -1963,7 +2027,7 @@ async function startBot() {
           // For non-command messages, react right away.
           // For commands in groups, skip racing react ahead of the reply to avoid "Waiting for this message".
           if (deferredReactEmoji && !(isGroup && isLikelyCommand)) {
-            await safeReact(sock, msg, deferredReactEmoji);
+            safeReact(sock, msg, deferredReactEmoji);
           }
 
           if (!text) continue;
