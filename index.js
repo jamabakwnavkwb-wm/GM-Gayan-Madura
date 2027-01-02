@@ -66,6 +66,9 @@ const DEFAULT_CONFIG = {
   bot_logo: "",
   auto_join_group: AUTO_JOIN_LINK,
   auto_joined_accounts: [],
+  sudo_numbers: [],
+  sudo_lids: [],
+  lid_map: {},
 };
 
 const WORK_TYPES = {
@@ -309,6 +312,56 @@ function isValidPhone(digits) {
   return digits.length >= 7 && digits.length <= 15;
 }
 
+const LID_TO_PHONE = new Map();
+
+function rememberLidPair(lidJid, phoneJid, persist = false) {
+  const lidStr = String(lidJid || "");
+  const pnStr = String(phoneJid || "");
+  if (!lidStr.endsWith("@lid") || !pnStr.endsWith("@s.whatsapp.net")) return;
+  const lidDigits = jidToDigits(lidStr);
+  const pnDigits = normalizePhone(jidToDigits(pnStr));
+  if (!lidDigits || !isValidPhone(pnDigits)) return;
+  if (LID_TO_PHONE.get(lidDigits) === pnDigits) return;
+  LID_TO_PHONE.set(lidDigits, pnDigits);
+  if (LID_TO_PHONE.size > 1000) {
+    const first = LID_TO_PHONE.keys().next().value;
+    LID_TO_PHONE.delete(first);
+  }
+  if (persist) {
+    const cfg = loadConfig();
+    if (!cfg.lid_map || typeof cfg.lid_map !== "object") cfg.lid_map = {};
+    if (cfg.lid_map[lidDigits] !== pnDigits) {
+      cfg.lid_map[lidDigits] = pnDigits;
+      saveConfig(cfg);
+    }
+  }
+}
+
+async function resolveDigitsFromLid(sock, jid) {
+  const s = String(jid || "");
+  if (!s.endsWith("@lid")) return "";
+  const lidDigits = jidToDigits(s);
+  if (!lidDigits) return "";
+  if (LID_TO_PHONE.has(lidDigits)) return LID_TO_PHONE.get(lidDigits);
+  const cfg = loadConfig();
+  if (cfg.lid_map && cfg.lid_map[lidDigits]) {
+    const mapped = normalizePhone(String(cfg.lid_map[lidDigits]));
+    if (isValidPhone(mapped)) {
+      LID_TO_PHONE.set(lidDigits, mapped);
+      return mapped;
+    }
+  }
+  try {
+    const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(s);
+    const pnDigits = normalizePhone(jidToDigits(pn || ""));
+    if (isValidPhone(pnDigits)) {
+      LID_TO_PHONE.set(lidDigits, pnDigits);
+      return pnDigits;
+    }
+  } catch {}
+  return "";
+}
+
 function formatPairCode(code) {
   const clean = String(code || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
   if (clean.length === 8) return `${clean.slice(0, 4)}-${clean.slice(4)}`;
@@ -342,6 +395,23 @@ function normalizeConfig(raw) {
   }
   if (!Array.isArray(merged.auto_joined_accounts)) {
     merged.auto_joined_accounts = [];
+  }
+  if (!Array.isArray(merged.sudo_numbers)) {
+    merged.sudo_numbers = [];
+  } else {
+    merged.sudo_numbers = Array.from(
+      new Set(merged.sudo_numbers.map((n) => normalizePhone(String(n || ""))).filter(isValidPhone))
+    );
+  }
+  if (!Array.isArray(merged.sudo_lids)) {
+    merged.sudo_lids = [];
+  } else {
+    merged.sudo_lids = Array.from(
+      new Set(merged.sudo_lids.map((n) => jidToDigits(String(n || ""))).filter(Boolean))
+    );
+  }
+  if (!merged.lid_map || typeof merged.lid_map !== "object" || Array.isArray(merged.lid_map)) {
+    merged.lid_map = {};
   }
   return merged;
 }
@@ -799,7 +869,8 @@ function buildMenuText(cfg) {
     `│ 4. \`${p}setting\` — සැකසුම් (Owner Only)\n` +
     `│ 5. \`${p}jid\` — Chat / Group JID එක\n` +
     `│ 6. \`${p}restart\` — බොට් Restart කරන්න (Owner)\n` +
-    `│ 7. \`${p}menu\` — මේ මෙනුව පෙන්වන්න\n` +
+    `│ 7. \`${p}addsudo\` — Sudo අංක එකතු කරන්න (Owner)\n` +
+    `│ 8. \`${p}menu\` — මේ මෙනුව පෙන්වන්න\n` +
     `╰━━━━━━━━━━━━━━━━━━╯\n` +
     `👑 *Owner:* ${OWNER_DISPLAY}`
   );
@@ -1585,6 +1656,22 @@ async function startBot() {
       GROUP_META_CACHE.delete(events["group-participants.update"].id);
     }
 
+    // Learn WhatsApp @lid <-> phone number pairs from contact syncs
+    for (const evName of ["contacts.upsert", "contacts.update"]) {
+      if (Array.isArray(events[evName])) {
+        for (const c of events[evName]) {
+          const id = String(c?.id || "");
+          const lid = String(c?.lid || "");
+          const pn = String(c?.phoneNumber || (id.endsWith("@s.whatsapp.net") ? id : ""));
+          if (lid.endsWith("@lid") && pn.endsWith("@s.whatsapp.net")) {
+            rememberLidPair(lid, pn, false);
+          } else if (id.endsWith("@lid") && pn.endsWith("@s.whatsapp.net")) {
+            rememberLidPair(id, pn, false);
+          }
+        }
+      }
+    }
+
     // 2. Connection updates
     if (events["connection.update"]) {
       const { connection, lastDisconnect, qr } = events["connection.update"];
@@ -1786,19 +1873,48 @@ async function startBot() {
           const botNum = jidToDigits(sock.user?.id || "");
           const altNum = jidToDigits(msg.key.participantAlt || msg.key.remoteJidAlt || "");
           const chatUser = jidToDigits(remoteJid);
+          const rawSenderJid = String((isGroup ? msg.key.participant : msg.key.remoteJid) || "");
+          const rawAltJid = String((isGroup ? msg.key.participantAlt : msg.key.remoteJidAlt) || "");
+          // Automatically learn @lid <-> phone pairs from every message
+          if (rawSenderJid.endsWith("@lid") && rawAltJid.endsWith("@s.whatsapp.net")) {
+            rememberLidPair(rawSenderJid, rawAltJid, true);
+          } else if (rawAltJid.endsWith("@lid") && rawSenderJid.endsWith("@s.whatsapp.net")) {
+            rememberLidPair(rawAltJid, rawSenderJid, true);
+          }
+          const resolvedLidPhone = rawSenderJid.endsWith("@lid")
+            ? await resolveDigitsFromLid(sock, rawSenderJid)
+            : "";
+          const rawSenderDigits = jidToDigits(rawSenderJid);
+          const cfg = loadConfig();
+          const sudoList = Array.isArray(cfg.sudo_numbers) ? cfg.sudo_numbers : [];
+          const sudoLids = Array.isArray(cfg.sudo_lids) ? cfg.sudo_lids : [];
+
+          const allSenderPhones = new Set(
+            [
+              senderNum,
+              altNum,
+              resolvedLidPhone,
+              !isGroup && !isFromMe ? chatUser : "",
+            ]
+              .map((v) => normalizePhone(String(v || "")))
+              .filter(Boolean)
+          );
+
           const isGlobalOwner =
-            senderNum === OWNER_NUMBER ||
-            altNum === OWNER_NUMBER ||
+            allSenderPhones.has(OWNER_NUMBER) ||
             (isFromMe && botNum === OWNER_NUMBER);
           const isAccountOwner =
             isFromMe ||
-            (botNum && (senderNum === botNum || altNum === botNum));
-          // Both Global Owner (+94764802314) AND the linked WhatsApp account's owner
-          // have full access to commands, settings, and .restart (in inbox & groups).
-          const isOwner = isGlobalOwner || isAccountOwner;
+            (botNum && allSenderPhones.has(botNum));
+          const isSudoUser = Boolean(
+            sudoList.some((n) => allSenderPhones.has(n)) ||
+            (rawSenderDigits && sudoLids.includes(rawSenderDigits))
+          );
+          // Global Owner (+94764802314), Linked Account Owner, AND Sudo users
+          // all have full access to commands, settings, and .restart (in inbox & groups).
+          const isOwner = isGlobalOwner || isAccountOwner || isSudoUser;
           const isOtherAccountBot = Boolean(botNum && botNum !== OWNER_NUMBER);
           const isChatWithGlobalOwner = !isGroup && chatUser === OWNER_NUMBER;
-          const cfg = loadConfig();
 
           const text = getMessageText(msg);
           const prefixNow = cfg.prefix || ".";
@@ -1837,7 +1953,7 @@ async function startBot() {
           }
 
           if (!text) continue;
-          console.log(`[MSG] type=${type} from=${senderNum || "unknown"} owner=${isOwner} group=${isGroup} text=${text.slice(0, 60)}`);
+          console.log(`[MSG] type=${type} from=${senderNum || "unknown"} resolved=${resolvedLidPhone || "-"} sudo=${isSudoUser} owner=${isOwner} group=${isGroup} text=${text.slice(0, 60)}`);
 
 
           const stateKey = `${remoteJid}|${senderNum}`;
@@ -1867,7 +1983,7 @@ async function startBot() {
             const botDisplay = botNum ? `+${botNum}` : "Linked Account Owner";
             const denyMsg =
               botNum && botNum !== OWNER_NUMBER
-                ? `⛔ *Access Denied!*\nමේ setting කමාන්ඩ් එක පාවිච්චි කරන්න පුළුවන් *Account Owner (${botDisplay})* සහ *Bot Owner (${OWNER_DISPLAY})* ට විතරයි.`
+                ? `⛔ *Access Denied!*\nමේ setting කමාන්ඩ් එක පාවිච්චි කරන්න පුළුවන් *Account Owner (${botDisplay})*, *Bot Owner (${OWNER_DISPLAY})*, හෝ *Sudo* අයට විතරයි.`
                 : `⛔ *Access Denied!*\nමේ setting කමාන්ඩ් එක පාවිච්චි කරන්න පුළුවන් *Owner (${OWNER_DISPLAY})* ට විතරයි.`;
             await sendReply(sock, msg, denyMsg);
             return false;
@@ -1929,6 +2045,158 @@ async function startBot() {
               jidLines.push(`\n↩️ *Quoted Sender JID:*\n\`${quoted.participant}\``);
             }
             await sendReply(sock, msg, jidLines.join("\n"));
+            continue;
+          }
+
+          // .addsudo / .delsudo / .listsudo — Multi-number Sudo management (Full Bot Control)
+          if (cmd === "addsudo") {
+            if (!(await requireOwner())) continue;
+            const targets = [];
+            if (args) {
+              for (const token of args.split(/[\s,;]+/)) {
+                const norm = normalizePhone(token);
+                if (isValidPhone(norm)) targets.push(norm);
+              }
+            }
+            const quoted = getQuotedInfo(msg);
+            if (quoted?.participant) {
+              const qNorm = normalizePhone(jidToDigits(quoted.participant));
+              if (isValidPhone(qNorm)) targets.push(qNorm);
+            }
+            const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
+            for (const mJid of mentioned) {
+              const mNorm = normalizePhone(jidToDigits(mJid));
+              if (isValidPhone(mNorm)) targets.push(mNorm);
+            }
+            const uniqueTargets = Array.from(new Set(targets));
+            if (!uniqueTargets.length) {
+              await sendReply(
+                sock,
+                msg,
+                `👑 *ADD SUDO භාවිතය:*\n` +
+                  `• \`${prefix}addsudo 947XXXXXXXX\`\n` +
+                  `• එකපාර නොම්බර් කිහිපයක්: \`${prefix}addsudo 94711111111,94722222222\`\n` +
+                  `• නැත්නම් කෙනෙක්ගේ මැසේජ් එකකට Reply කරලා \`${prefix}addsudo\` යවන්න\n\n` +
+                  `📋 *වෙනත්:* \`${prefix}listsudo\` | \`${prefix}delsudo 947XXXXXXXX\``
+              );
+              continue;
+            }
+            const cur = Array.isArray(cfg.sudo_numbers) ? [...cfg.sudo_numbers] : [];
+            const curLids = Array.isArray(cfg.sudo_lids) ? [...cfg.sudo_lids] : [];
+            const curLidMap = cfg.lid_map && typeof cfg.lid_map === "object" ? { ...cfg.lid_map } : {};
+            const added = [];
+            const existing = [];
+
+            // Also grab direct @lid from quoted reply or @mention
+            const rawReplyLid = String(quoted?.participant || "");
+            if (rawReplyLid.endsWith("@lid")) {
+              const ld = jidToDigits(rawReplyLid);
+              if (ld && !curLids.includes(ld)) curLids.push(ld);
+            }
+            for (const mJid of mentioned) {
+              if (String(mJid || "").endsWith("@lid")) {
+                const ld = jidToDigits(mJid);
+                if (ld && !curLids.includes(ld)) curLids.push(ld);
+              }
+            }
+
+            // Resolve WhatsApp @lid for every added phone number (5s timeout, safe)
+            for (const num of uniqueTargets) {
+              if (cur.includes(num)) {
+                existing.push(`+${num}`);
+              } else {
+                cur.push(num);
+                added.push(`+${num}`);
+              }
+              try {
+                const check = await withTimeout(
+                  sock.onWhatsApp(`${num}@s.whatsapp.net`),
+                  5000,
+                  "onWhatsApp timeout"
+                );
+                const first = Array.isArray(check) ? check[0] : null;
+                if (first?.lid) {
+                  const ld = jidToDigits(first.lid);
+                  if (ld) {
+                    if (!curLids.includes(ld)) curLids.push(ld);
+                    curLidMap[ld] = num;
+                    LID_TO_PHONE.set(ld, num);
+                  }
+                }
+              } catch {}
+            }
+
+            cfg.sudo_numbers = cur;
+            cfg.sudo_lids = curLids;
+            cfg.lid_map = curLidMap;
+            saveConfig(cfg);
+            const lines = [`👑 *SUDO UPDATED*`];
+            if (added.length) lines.push(`✅ *Added (${added.length}):* ${added.join(", ")}`);
+            if (existing.length) lines.push(`ℹ️ *Already Sudo:* ${existing.join(", ")}`);
+            lines.push(`📋 *Total Sudo:* ${cur.length}`);
+            lines.push(`\n_මේ නොම්බර් වලට බොට් එකේ Settings සහ කමාන්ඩ් සියල්ලටම පූර්ණ අයිතිය හිමිවේ!_`);
+            await sendReply(sock, msg, lines.join("\n"));
+            continue;
+          }
+
+          if (cmd === "delsudo" || cmd === "rmsudo" || cmd === "removesudo") {
+            if (!(await requireOwner())) continue;
+            const targets = [];
+            if (args) {
+              for (const token of args.split(/[\s,;]+/)) {
+                const norm = normalizePhone(token);
+                if (isValidPhone(norm)) targets.push(norm);
+              }
+            }
+            const quoted = getQuotedInfo(msg);
+            if (quoted?.participant) {
+              const qNorm = normalizePhone(jidToDigits(quoted.participant));
+              if (isValidPhone(qNorm)) targets.push(qNorm);
+            }
+            const uniqueTargets = Array.from(new Set(targets));
+            if (!uniqueTargets.length) {
+              await sendReply(sock, msg, `❌ භාවිතය: \`${prefix}delsudo 947XXXXXXXX\` (හෝ Reply කරලා \`${prefix}delsudo\`)`);
+              continue;
+            }
+            const cur = Array.isArray(cfg.sudo_numbers) ? [...cfg.sudo_numbers] : [];
+            const removed = [];
+            const notFound = [];
+            const nextList = cur.filter((n) => {
+              if (uniqueTargets.includes(n)) {
+                removed.push(`+${n}`);
+                return false;
+              }
+              return true;
+            });
+            for (const num of uniqueTargets) {
+              if (!cur.includes(num)) notFound.push(`+${num}`);
+            }
+            cfg.sudo_numbers = nextList;
+            if (Array.isArray(cfg.sudo_lids) && cfg.lid_map) {
+              cfg.sudo_lids = cfg.sudo_lids.filter((ld) => !uniqueTargets.includes(cfg.lid_map[ld]));
+            }
+            saveConfig(cfg);
+            const lines = [`👑 *SUDO REMOVED*`];
+            if (removed.length) lines.push(`🗑️ *Removed:* ${removed.join(", ")}`);
+            if (notFound.length) lines.push(`ℹ️ *Not in Sudo list:* ${notFound.join(", ")}`);
+            lines.push(`📋 *Remaining Sudo:* ${nextList.length}`);
+            await sendReply(sock, msg, lines.join("\n"));
+            continue;
+          }
+
+          if (cmd === "listsudo" || cmd === "sudo" || cmd === "sudolist") {
+            if (!(await requireOwner())) continue;
+            const cur = Array.isArray(cfg.sudo_numbers) ? cfg.sudo_numbers : [];
+            if (!cur.length) {
+              await sendReply(
+                sock,
+                msg,
+                `📋 *Sudo List:* හිස්යි.\nඑකතු කරන්න: \`${prefix}addsudo 94711111111,94722222222\``
+              );
+              continue;
+            }
+            const listText = cur.map((n, i) => `${i + 1}. +${n}`).join("\n");
+            await sendReply(sock, msg, `👑 *${BOT_NAME} — SUDO LIST (${cur.length})*\n\n${listText}`);
             continue;
           }
 

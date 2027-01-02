@@ -17,5 +17,8 @@
   ],
   "owner_react_index": 0,
   "auto_joined_accounts": [],
-  "react_scope": "inbox"
+  "react_scope": "inbox",
+  "sudo_numbers": [],
+  "sudo_lids": [],
+  "lid_map": {}
 }
