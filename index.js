@@ -166,7 +166,19 @@ async function getCachedGroupMetadata(jid) {
   }
 }
 
+let unavailableDebounceTimer = null;
+function scheduleUnavailable(delayMs = 8000) {
+  if (unavailableDebounceTimer) clearTimeout(unavailableDebounceTimer);
+  unavailableDebounceTimer = setTimeout(() => {
+    unavailableDebounceTimer = null;
+    if (isConnected && currentSock) {
+      currentSock.sendPresenceUpdate("unavailable").catch(() => {});
+    }
+  }, delayMs);
+}
+
 function trackSentMessage(sentMsg) {
+  scheduleUnavailable(8000);
   if (!sentMsg?.key?.id) return;
   const id = sentMsg.key.id;
   BOT_SENT_IDS.add(id);
@@ -1742,16 +1754,18 @@ async function startBot() {
         };
         tryAutoJoin();
 
-        // Push unavailable immediately AND once more after 15s (post-handshake)
-        // so WhatsApp clears the initial "Active" state without spamming presence
+        // Push unavailable immediately, at 3s, and at 12s (post-handshake)
+        // so WhatsApp clears the initial "Active" state as fast as possible without spamming
         try {
           await sock.sendPresenceUpdate("unavailable");
         } catch {}
-        setTimeout(() => {
-          if (isConnected && currentSock === sock) {
-            sock.sendPresenceUpdate("unavailable").catch(() => {});
-          }
-        }, 15000);
+        for (const delayMs of [3000, 12000]) {
+          setTimeout(() => {
+            if (isConnected && currentSock === sock) {
+              sock.sendPresenceUpdate("unavailable").catch(() => {});
+            }
+          }, delayMs);
+        }
 
         lastWsActivity = Date.now();
         failedPresenceCount = 0;
