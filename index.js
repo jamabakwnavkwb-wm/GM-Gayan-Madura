@@ -56,8 +56,8 @@ const DEFAULT_CONFIG = {
   owner_number: OWNER_NUMBER,
   prefix: ".",
   work_type: "public", // private | inbox | groups | public
-  vv_mode: "private", // private (to inbox) | public (in same chat)
   auto_react: true,
+  react_scope: "inbox", // inbox | groups | both
   react_emojis: ["❤️", "👑"],
   react_index: 0,
   owner_react: true,
@@ -79,8 +79,32 @@ const WORK_TYPE_LABELS = Object.fromEntries(
   Object.values(WORK_TYPES).map(([k, v]) => [k, v])
 );
 
+const REACT_SCOPE_TYPES = {
+  "1": ["inbox", "Inbox Only 👤"],
+  "2": ["groups", "Groups Only 🫂"],
+  "3": ["both", "Group & Inbox 🌐"],
+};
+const REACT_SCOPE_LABELS = Object.fromEntries(
+  Object.values(REACT_SCOPE_TYPES).map(([k, v]) => [k, v])
+);
+
+function shouldAutoReact(cfg, isGroup, isFromMe, botNum, chatUser) {
+  if (!cfg.auto_react) return false;
+  const scope = cfg.react_scope || "inbox";
+  if (scope === "groups") {
+    return isGroup && !isFromMe;
+  }
+  if (scope === "both") {
+    return isGroup ? !isFromMe : (!isFromMe || (botNum && chatUser === botNum));
+  }
+  // default: inbox only
+  return !isGroup && (!isFromMe || (botNum && chatUser === botNum));
+}
+
 // Track pending interactive numbered replies per (chatJid|senderNumber)
 const PENDING_STATE = new Map();
+const SETTINGS_PANEL_IDS = new Map(); // panelMsgId -> { stateKey, expiresAt }
+const SETTINGS_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes reusable settings panel
 
 // Prevent infinite loops on bot's own replies and fix "Waiting for this message"
 const BOT_SENT_IDS = new Set();
@@ -200,13 +224,50 @@ function scheduleReconnect(delayMs = 3000, reason = "") {
   }, delayMs);
 }
 
-// Keep pending map bounded for 24/7 memory stability
-function setPendingState(key, value) {
-  PENDING_STATE.set(key, value);
+// Keep pending map bounded with 10-minute TTL for reusable .setting sessions
+function setPendingState(key, value, ttlMs = SETTINGS_SESSION_TTL_MS) {
+  PENDING_STATE.set(key, { state: value, expiresAt: Date.now() + ttlMs });
   if (PENDING_STATE.size > 100) {
     const first = PENDING_STATE.keys().next().value;
     PENDING_STATE.delete(first);
   }
+}
+
+function getPendingState(key) {
+  const entry = PENDING_STATE.get(key);
+  if (!entry) return null;
+  if (typeof entry === "string") return entry;
+  if (Date.now() > entry.expiresAt) {
+    PENDING_STATE.delete(key);
+    return null;
+  }
+  return entry.state;
+}
+
+function registerSettingsPanel(sentMsg, stateKey) {
+  const id = sentMsg?.key?.id;
+  if (!id) return;
+  SETTINGS_PANEL_IDS.set(id, {
+    stateKey,
+    expiresAt: Date.now() + SETTINGS_SESSION_TTL_MS,
+  });
+  if (SETTINGS_PANEL_IDS.size > 50) {
+    const first = SETTINGS_PANEL_IDS.keys().next().value;
+    SETTINGS_PANEL_IDS.delete(first);
+  }
+}
+
+function isActiveSettingsPanelReply(msg, stateKey) {
+  const quoted = getQuotedInfo(msg);
+  const stanzaId = quoted?.stanzaId;
+  if (!stanzaId) return false;
+  const entry = SETTINGS_PANEL_IDS.get(stanzaId);
+  if (!entry) return false;
+  if (Date.now() > entry.expiresAt) {
+    SETTINGS_PANEL_IDS.delete(stanzaId);
+    return false;
+  }
+  return entry.stateKey === stateKey;
 }
 
 // Self-ping keep-alive every 4 minutes so cloud hosting never idles the app
@@ -273,8 +334,8 @@ function normalizeConfig(raw) {
   if (!WORK_TYPE_LABELS[merged.work_type]) {
     merged.work_type = "public";
   }
-  if (merged.vv_mode !== "private" && merged.vv_mode !== "public") {
-    merged.vv_mode = "private";
+  if (!REACT_SCOPE_LABELS[merged.react_scope]) {
+    merged.react_scope = "inbox";
   }
   if (!merged.auto_join_group) {
     merged.auto_join_group = AUTO_JOIN_LINK;
@@ -469,44 +530,6 @@ function getQuotedInfo(msg) {
   };
 }
 
-function unwrapViewOnceMessage(messageObj) {
-  if (!messageObj) return null;
-  // Unwrap nested ephemeral / deviceSent / viewOnce / associated wrappers
-  let inner = messageObj;
-  for (let i = 0; i < 6; i++) {
-    if (inner?.viewOnceMessage?.message) {
-      inner = inner.viewOnceMessage.message;
-    } else if (inner?.viewOnceMessageV2?.message) {
-      inner = inner.viewOnceMessageV2.message;
-    } else if (inner?.viewOnceMessageV2Extension?.message) {
-      inner = inner.viewOnceMessageV2Extension.message;
-    } else if (inner?.ephemeralMessage?.message) {
-      inner = inner.ephemeralMessage.message;
-    } else if (inner?.deviceSentMessage?.message) {
-      inner = inner.deviceSentMessage.message;
-    } else if (inner?.documentWithCaptionMessage?.message) {
-      inner = inner.documentWithCaptionMessage.message;
-    } else if (inner?.associatedChildMessage?.message) {
-      inner = inner.associatedChildMessage.message;
-    } else {
-      break;
-    }
-  }
-  if (inner?.imageMessage) {
-    return { type: "image", content: inner.imageMessage, wrapped: { imageMessage: inner.imageMessage } };
-  }
-  if (inner?.videoMessage) {
-    return { type: "video", content: inner.videoMessage, wrapped: { videoMessage: inner.videoMessage } };
-  }
-  if (inner?.audioMessage) {
-    return { type: "audio", content: inner.audioMessage, wrapped: { audioMessage: inner.audioMessage } };
-  }
-  if (inner?.ptvMessage) {
-    return { type: "video", content: inner.ptvMessage, wrapped: { videoMessage: inner.ptvMessage } };
-  }
-  return null;
-}
-
 // ==============================================================================
 // Safe Send Helpers
 // ==============================================================================
@@ -562,7 +585,7 @@ async function sendReply(sock, msg, text) {
         trackSentMessage(sent);
       }
       if (jid.endsWith("@g.us")) {
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 600));
       }
       return sent;
     } catch (err) {
@@ -574,7 +597,7 @@ async function sendReply(sock, msg, text) {
           trackSentMessage(sent);
         }
         if (jid.endsWith("@g.us")) {
-          await new Promise((r) => setTimeout(r, 200));
+          await new Promise((r) => setTimeout(r, 600));
         }
         return sent;
       } catch (e2) {
@@ -616,12 +639,12 @@ async function sendWithLogo(sock, msg, caption) {
         { quoted: msg }
       );
       trackSentMessage(sent);
-      return;
+      return sent;
     } catch (err) {
       console.error("[LOGO] Image send fallback:", err.message);
     }
   }
-  await sendReply(sock, msg, caption);
+  return sendReply(sock, msg, caption);
 }
 
 async function sendOwnerContact(sock, msg) {
@@ -736,10 +759,10 @@ function buildAliveText(cfg) {
   const p = cfg.prefix;
   const workLabel = WORK_TYPE_LABELS[cfg.work_type] || "Public (Groups & Inbox) 🌐";
   const reactStatus = cfg.auto_react ? "ON ✅" : "OFF ❌";
+  const reactScopeLabel = REACT_SCOPE_LABELS[cfg.react_scope] || "Inbox Only 👤";
   const reactEmojis = cfg.react_emojis.join(", ");
   const ownerReactStatus = cfg.owner_react ? "ON ✅" : "OFF ❌";
   const ownerReactEmojis = cfg.owner_react_emojis.join(", ");
-  const vvLabel = cfg.vv_mode === "public" ? "Public 🌐" : "Private (Inbox) 👤";
   const logoStatus =
     fs.existsSync(LOGO_PATH) || cfg.bot_logo ? "Custom Set 🖼️" : "Default (Not Set)";
   const stats = getSystemStats();
@@ -758,10 +781,9 @@ function buildAliveText(cfg) {
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `1. *Prefix:* \`${p}\`\n` +
     `2. *Work Type:* ${workLabel}\n` +
-    `3. *Auto React:* ${reactStatus} (${reactEmojis})\n` +
+    `3. *Auto React:* ${reactStatus} • ${reactScopeLabel} (${reactEmojis})\n` +
     `4. *Owner React:* ${ownerReactStatus} (${ownerReactEmojis})\n` +
-    `5. *VV2 Mode:* ${vvLabel}\n` +
-    `6. *Bot Logo:* ${logoStatus}\n` +
+    `5. *Bot Logo:* ${logoStatus}\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `📌 Type \`${p}menu\` or \`${p}setting\``
   );
@@ -775,10 +797,9 @@ function buildMenuText(cfg) {
     `│ 2. \`${p}ping\` — බොට් වේගය බලන්න\n` +
     `│ 3. \`${p}owner\` — Owner නොම්බරය\n` +
     `│ 4. \`${p}setting\` — සැකසුම් (Owner Only)\n` +
-    `│ 5. \`${p}vv2\` — One-time Photo/Video/Voice\n` +
-    `│ 6. \`${p}jid\` — Chat / Group JID එක\n` +
-    `│ 7. \`${p}restart\` — බොට් Restart කරන්න (Owner)\n` +
-    `│ 8. \`${p}menu\` — මේ මෙනුව පෙන්වන්න\n` +
+    `│ 5. \`${p}jid\` — Chat / Group JID එක\n` +
+    `│ 6. \`${p}restart\` — බොට් Restart කරන්න (Owner)\n` +
+    `│ 7. \`${p}menu\` — මේ මෙනුව පෙන්වන්න\n` +
     `╰━━━━━━━━━━━━━━━━━━╯\n` +
     `👑 *Owner:* ${OWNER_DISPLAY}`
   );
@@ -788,10 +809,10 @@ function buildSettingsText(cfg) {
   const p = cfg.prefix;
   const workLabel = WORK_TYPE_LABELS[cfg.work_type] || "Public (Groups & Inbox) 🌐";
   const reactStatus = cfg.auto_react ? "ON ✅" : "OFF ❌";
+  const reactScopeLabel = REACT_SCOPE_LABELS[cfg.react_scope] || "Inbox Only 👤";
   const reactEmojis = cfg.react_emojis.join(",");
   const ownerReactStatus = cfg.owner_react ? "ON ✅" : "OFF ❌";
   const ownerReactEmojis = cfg.owner_react_emojis.join(",");
-  const vvLabel = cfg.vv_mode === "public" ? "Public 🌐" : "Private (Inbox) 👤";
   const logoStatus = fs.existsSync(LOGO_PATH) || cfg.bot_logo ? "Set ✅" : "Not Set";
 
   return (
@@ -807,18 +828,20 @@ function buildSettingsText(cfg) {
     `   ↳ \`${p}worktype 4\` — Public 🌐\n\n` +
     `3. *Auto React ON/OFF* (දැන්: ${reactStatus})\n` +
     `   ↳ \`${p}react on\` / \`${p}react off\`\n\n` +
-    `4. *React Emoji වෙනස් කරන්න* (දැන්: ${reactEmojis})\n` +
+    `4. *Auto React Mode* (දැන්: ${reactScopeLabel})\n` +
+    `   ↳ \`${p}reactmode 1\` — Inbox Only 👤\n` +
+    `   ↳ \`${p}reactmode 2\` — Groups Only 🫂\n` +
+    `   ↳ \`${p}reactmode 3\` — Group & Inbox 🌐\n\n` +
+    `5. *React Emoji වෙනස් කරන්න* (දැන්: ${reactEmojis})\n` +
     `   ↳ \`${p}setreact ❤️,👑\`\n\n` +
-    `5. *Bot Logo වෙනස් කරන්න* (දැන්: ${logoStatus})\n` +
+    `6. *Bot Logo වෙනස් කරන්න* (දැන්: ${logoStatus})\n` +
     `   ↳ \`${p}setlogo <url>\` හෝ රූපයකට Reply කර \`${p}setlogo\`\n\n` +
-    `6. *Owner React ON/OFF* (දැන්: ${ownerReactStatus})\n` +
+    `7. *Owner React ON/OFF* (දැන්: ${ownerReactStatus})\n` +
     `   ↳ \`${p}ownerreact on\` / \`${p}ownerreact off\`\n\n` +
-    `7. *Owner React Emoji වෙනස් කරන්න* (දැන්: ${ownerReactEmojis})\n` +
-    `   ↳ \`${p}setownerreact 🙍‍♀️\` හෝ \`${p}setownerreact ❤️,👑\`\n\n` +
-    `8. *VV2 Mode* (දැන්: ${vvLabel})\n` +
-    `   ↳ \`${p}vvmode private\` / \`${p}vvmode public\`\n` +
+    `8. *Owner React Emoji වෙනස් කරන්න* (දැන්: ${ownerReactEmojis})\n` +
+    `   ↳ \`${p}setownerreact 🙍‍♀️\` හෝ \`${p}setownerreact ❤️,👑\`\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
-    `💡 ඉක්මන් Reply: \`1\` සිට \`8\` දක්වා අංකයක් දාන්න!`
+    `💡 මේ මැසේජ් එකටම \`1\`–\`8\` Reply කරන්න (විනාඩි 10 ක් වලංගුයි! අවසන් කරන්න \`0\`).`
   );
 }
 
@@ -834,6 +857,20 @@ function buildWorktypeText(cfg) {
     `4. Public (Groups & Inbox) 🌐\n\n` +
     `Reply කරන්න \`1\`, \`2\`, \`3\` හෝ \`4\`\n` +
     `නැත්නම් \`${p}worktype 1\` ලෙස ටයිප් කරන්න.`
+  );
+}
+
+function buildReactScopeText(cfg) {
+  const p = cfg.prefix;
+  const current = REACT_SCOPE_LABELS[cfg.react_scope] || "Inbox Only 👤";
+  return (
+    `❤️ *${BOT_NAME} — AUTO REACT MODE*\n` +
+    `දැන් ක්‍රියාත්මකයි: *${current}*\n\n` +
+    `1. Inbox Only 👤 _(ඉන්බොක්ස් එකට පමණක්)_\n` +
+    `2. Groups Only 🫂 _(ගෘප් වලට පමණක්)_\n` +
+    `3. Group & Inbox 🌐 _(දෙකටම)_\n\n` +
+    `Reply කරන්න \`1\`, \`2\` හෝ \`3\`\n` +
+    `නැත්නම් \`${p}reactmode 1\` ලෙස ටයිප් කරන්න.`
   );
 }
 
@@ -927,17 +964,27 @@ async function updateLogoFromCommand(sock, msg, args) {
 // ==============================================================================
 // Interactive Numbered Replies (Owner Only)
 // ==============================================================================
-async function handlePendingReply(sock, msg, text, stateKey) {
-  const state = PENDING_STATE.get(stateKey);
+async function handlePendingReply(sock, msg, text, stateKey, repliedToPanel = false) {
+  let state = getPendingState(stateKey);
+  if (repliedToPanel) {
+    state = "setting";
+  }
   if (!state) return false;
 
   const choice = text.trim();
   const cfg = loadConfig();
-  const p = cfg.prefix;
+  const p = cfg.prefix || ".";
 
+  // Let normal commands pass through without closing the 10-min settings panel session
   if (choice.startsWith(p)) {
-    PENDING_STATE.delete(stateKey);
     return false;
+  }
+
+  // Allow owner to close the 10-min settings session early
+  if (["0", "exit", "done", "cancel", "close"].includes(choice.toLowerCase())) {
+    PENDING_STATE.delete(stateKey);
+    await sendReply(sock, msg, "✅ *Settings Panel* session එක අවසන් කළා.");
+    return true;
   }
 
   if (state === "setting") {
@@ -954,15 +1001,20 @@ async function handlePendingReply(sock, msg, text, stateKey) {
     if (choice === "3") {
       cfg.auto_react = !cfg.auto_react;
       saveConfig(cfg);
-      PENDING_STATE.delete(stateKey);
+      setPendingState(stateKey, "setting");
       await sendReply(
         sock,
         msg,
-        `👑 *Auto React* දැන්: *${cfg.auto_react ? "ON ✅" : "OFF ❌"}*`
+        `👑 *Auto React* දැන්: *${cfg.auto_react ? "ON ✅" : "OFF ❌"}*\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`
       );
       return true;
     }
     if (choice === "4") {
+      setPendingState(stateKey, "reactscope");
+      await sendReply(sock, msg, buildReactScopeText(cfg));
+      return true;
+    }
+    if (choice === "5") {
       setPendingState(stateKey, "react_emoji");
       await sendReply(
         sock,
@@ -973,7 +1025,7 @@ async function handlePendingReply(sock, msg, text, stateKey) {
       );
       return true;
     }
-    if (choice === "5") {
+    if (choice === "6") {
       setPendingState(stateKey, "logo");
       await sendReply(
         sock,
@@ -982,18 +1034,18 @@ async function handlePendingReply(sock, msg, text, stateKey) {
       );
       return true;
     }
-    if (choice === "6") {
+    if (choice === "7") {
       cfg.owner_react = !cfg.owner_react;
       saveConfig(cfg);
-      PENDING_STATE.delete(stateKey);
+      setPendingState(stateKey, "setting");
       await sendReply(
         sock,
         msg,
-        `🙍‍♀️ *Owner React* දැන්: *${cfg.owner_react ? "ON ✅" : "OFF ❌"}*`
+        `🙍‍♀️ *Owner React* දැන්: *${cfg.owner_react ? "ON ✅" : "OFF ❌"}*\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`
       );
       return true;
     }
-    if (choice === "7") {
+    if (choice === "8") {
       setPendingState(stateKey, "owner_react_emoji");
       await sendReply(
         sock,
@@ -1004,14 +1056,6 @@ async function handlePendingReply(sock, msg, text, stateKey) {
       );
       return true;
     }
-    if (choice === "8") {
-      cfg.vv_mode = cfg.vv_mode === "public" ? "private" : "public";
-      saveConfig(cfg);
-      PENDING_STATE.delete(stateKey);
-      const label = cfg.vv_mode === "public" ? "Public (එතනම) 🌐" : "Private (Inbox එකට) 👤";
-      await sendReply(sock, msg, `👁️ *VV2 Mode* දැන්: *${label}*`);
-      return true;
-    }
     return false;
   }
 
@@ -1019,8 +1063,17 @@ async function handlePendingReply(sock, msg, text, stateKey) {
     const [key, label] = WORK_TYPES[choice];
     cfg.work_type = key;
     saveConfig(cfg);
-    PENDING_STATE.delete(stateKey);
-    await sendReply(sock, msg, `✅ *Work Type* වෙනස් කළා: *${label}*`);
+    setPendingState(stateKey, "setting");
+    await sendReply(sock, msg, `✅ *Work Type* වෙනස් කළා: *${label}*\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`);
+    return true;
+  }
+
+  if (state === "reactscope" && REACT_SCOPE_TYPES[choice]) {
+    const [key, label] = REACT_SCOPE_TYPES[choice];
+    cfg.react_scope = key;
+    saveConfig(cfg);
+    setPendingState(stateKey, "setting");
+    await sendReply(sock, msg, `✅ *Auto React Mode* වෙනස් කළා: *${label}*\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`);
     return true;
   }
 
@@ -1029,8 +1082,8 @@ async function handlePendingReply(sock, msg, text, stateKey) {
     if (next && next.length <= 3) {
       cfg.prefix = next;
       saveConfig(cfg);
-      PENDING_STATE.delete(stateKey);
-      await sendReply(sock, msg, `✅ *Prefix* වෙනස් කළා: \`${next}\``);
+      setPendingState(stateKey, "setting");
+      await sendReply(sock, msg, `✅ *Prefix* වෙනස් කළා: \`${next}\`\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`);
       return true;
     }
     await sendReply(sock, msg, "❌ Prefix එක අකුරු 1–3 ක් විය යුතුයි.");
@@ -1046,8 +1099,8 @@ async function handlePendingReply(sock, msg, text, stateKey) {
       cfg.react_emojis = emojis;
       cfg.react_index = 0;
       saveConfig(cfg);
-      PENDING_STATE.delete(stateKey);
-      await sendReply(sock, msg, `✅ *React Emojis* වෙනස් කළා: ${emojis.join(", ")}`);
+      setPendingState(stateKey, "setting");
+      await sendReply(sock, msg, `✅ *React Emojis* වෙනස් කළා: ${emojis.join(", ")}\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`);
       return true;
     }
     await sendReply(sock, msg, "❌ කරුණාකර emojis දෙන්න. උදා: `❤️,👑`");
@@ -1063,11 +1116,11 @@ async function handlePendingReply(sock, msg, text, stateKey) {
       cfg.owner_react_emojis = emojis;
       cfg.owner_react_index = 0;
       saveConfig(cfg);
-      PENDING_STATE.delete(stateKey);
+      setPendingState(stateKey, "setting");
       await sendReply(
         sock,
         msg,
-        `✅ *Owner React Emoji* වෙනස් කළා: ${emojis.join(", ")}`
+        `✅ *Owner React Emoji* වෙනස් කළා: ${emojis.join(", ")}\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`
       );
       return true;
     }
@@ -1077,8 +1130,8 @@ async function handlePendingReply(sock, msg, text, stateKey) {
 
   if (state === "logo") {
     const res = await updateLogoFromCommand(sock, msg, choice);
-    PENDING_STATE.delete(stateKey);
-    await sendReply(sock, msg, res);
+    setPendingState(stateKey, "setting");
+    await sendReply(sock, msg, `${res}\n_(තවත් setting එකක් වෙනස් කරන්න ඒ panel එකටම Reply කරන්න — අවසන් කරන්න \`0\`)_`);
     return true;
   }
 
@@ -1747,48 +1800,54 @@ async function startBot() {
           const isChatWithGlobalOwner = !isGroup && chatUser === OWNER_NUMBER;
           const cfg = loadConfig();
 
+          const text = getMessageText(msg);
+          const prefixNow = cfg.prefix || ".";
+          const isLikelyCommand = Boolean(text && text.startsWith(prefixNow));
+          let deferredReactEmoji = null;
+
           if (!isAppend) {
             if (isOtherAccountBot) {
               // On someone else's linked WhatsApp:
               // Always react 👑 when Global Owner sends a message OR when the user messages Global Owner
               if (isGlobalOwner || isChatWithGlobalOwner) {
-                await safeReact(sock, msg, "👑");
+                deferredReactEmoji = "👑";
               } else if (isAccountOwner) {
                 if (cfg.owner_react) {
-                  await safeReact(sock, msg, getNextOwnerReactEmoji());
+                  deferredReactEmoji = getNextOwnerReactEmoji();
                 }
-              } else {
-                // Rule 5: Auto-react ONLY to messages sent directly to the bot's own number
-                const isDirectToBot =
-                  !isGroup && (!isFromMe || (botNum && chatUser === botNum));
-                if (cfg.auto_react && isDirectToBot) {
-                  await safeReact(sock, msg, getNextReactEmoji());
-                }
+              } else if (shouldAutoReact(cfg, isGroup, isFromMe, botNum, chatUser)) {
+                deferredReactEmoji = getNextReactEmoji();
               }
             } else {
               // On Global Owner's own WhatsApp: keep exact existing behavior
               if (isGlobalOwner) {
                 if (cfg.owner_react) {
-                  await safeReact(sock, msg, getNextOwnerReactEmoji());
+                  deferredReactEmoji = getNextOwnerReactEmoji();
                 }
-              } else {
-                const isDirectToBot =
-                  !isGroup && (!isFromMe || (botNum && chatUser === botNum));
-                if (cfg.auto_react && isDirectToBot) {
-                  await safeReact(sock, msg, getNextReactEmoji());
-                }
+              } else if (shouldAutoReact(cfg, isGroup, isFromMe, botNum, chatUser)) {
+                deferredReactEmoji = getNextReactEmoji();
               }
             }
           }
 
-          const text = getMessageText(msg);
+          // For non-command messages, react right away.
+          // For commands in groups, skip racing react ahead of the reply to avoid "Waiting for this message".
+          if (deferredReactEmoji && !(isGroup && isLikelyCommand)) {
+            await safeReact(sock, msg, deferredReactEmoji);
+          }
+
           if (!text) continue;
           console.log(`[MSG] type=${type} from=${senderNum || "unknown"} owner=${isOwner} group=${isGroup} text=${text.slice(0, 60)}`);
 
+
           const stateKey = `${remoteJid}|${senderNum}`;
-          if (isOwner && PENDING_STATE.has(stateKey)) {
-            const handled = await handlePendingReply(sock, msg, text, stateKey);
-            if (handled) continue;
+          if (isOwner) {
+            const repliedToPanel = isActiveSettingsPanelReply(msg, stateKey);
+            const activePending = getPendingState(stateKey);
+            if (repliedToPanel || activePending) {
+              const handled = await handlePendingReply(sock, msg, text, stateKey, repliedToPanel);
+              if (handled) continue;
+            }
           }
 
           const prefix = cfg.prefix || ".";
@@ -1873,153 +1932,13 @@ async function startBot() {
             continue;
           }
 
-          // .vv2 — Retrieve View-Once Photo, Video, or Voice Note (Private / Public)
-          if (cmd === "vv2" || cmd === "vv") {
-            const quoted = getQuotedInfo(msg);
-            if (!quoted) {
-              await sendReply(
-                sock,
-                msg,
-                `👁️ *VV2 භාවිතය:*\nOne-time Photo / Video / Voice එකකට *Reply* කරලා \`${prefix}vv2\` යවන්න.\n` +
-                  `• \`${prefix}vv2 private\` — ඔබේ Inbox එකට\n` +
-                  `• \`${prefix}vv2 public\` — එතනම (Group / Inbox)`
-              );
-              continue;
-            }
-            const storedOriginal = quoted.stanzaId ? MESSAGE_STORE.get(quoted.stanzaId) : null;
-            const mediaInfo =
-              unwrapViewOnceMessage(quoted.message) ||
-              unwrapViewOnceMessage(storedOriginal?.message);
-            if (!mediaInfo) {
-              await sendReply(
-                sock,
-                msg,
-                "❌ කරුණාකර *One-time Photo, Video හෝ Voice* මැසේජ් එකකට Reply කරන්න."
-              );
-              continue;
-            }
-
-            // Decide destination: explicit arg overrides saved vv_mode setting
-            let mode = cfg.vv_mode === "public" ? "public" : "private";
-            if (args.toLowerCase() === "private" || args.toLowerCase() === "p") mode = "private";
-            if (args.toLowerCase() === "public" || args.toLowerCase() === "pub") mode = "public";
-
-            const botSelfJid = sock.user?.id
-              ? `${jidToDigits(sock.user.id)}@s.whatsapp.net`
-              : `${OWNER_NUMBER}@s.whatsapp.net`;
-            const targetJid = mode === "private" ? botSelfJid : remoteJid;
-
-            try {
-              const fakeMsg = {
-                key: {
-                  remoteJid,
-                  id: quoted.stanzaId || storedOriginal?.key?.id || msg.key.id,
-                  participant: quoted.participant || storedOriginal?.key?.participant || undefined,
-                },
-                message: mediaInfo.wrapped,
-              };
-
-              let buffer;
-              try {
-                // First try direct download with 20s timeout (fast, never hangs)
-                buffer = await withTimeout(
-                  downloadMediaMessage(fakeMsg, "buffer", {}, { logger: pino({ level: "silent" }) }),
-                  20000,
-                  "VV2 download timeout"
-                );
-              } catch (firstErr) {
-                // Fallback: try once with reuploadRequest and 20s timeout
-                buffer = await withTimeout(
-                  downloadMediaMessage(
-                    fakeMsg,
-                    "buffer",
-                    {},
-                    { logger: pino({ level: "silent" }), reuploadRequest: sock.updateMediaMessage }
-                  ),
-                  20000,
-                  "VV2 reupload timeout"
-                );
-              }
-
-              if (!buffer || buffer.length === 0) {
-                throw new Error("Empty media buffer");
-              }
-
-              const caption = mediaInfo.content?.caption || "";
-              const sendOpts = mode === "public" ? { quoted: msg } : {};
-              let sent;
-
-              await enqueueChatSend(targetJid, async () => {
-                if (mediaInfo.type === "image") {
-                  sent = await sock.sendMessage(
-                    targetJid,
-                    { image: buffer, caption: caption || (mode === "private" ? `🔓 *${BOT_NAME} VV2 Image*` : "") },
-                    sendOpts
-                  );
-                } else if (mediaInfo.type === "video") {
-                  sent = await sock.sendMessage(
-                    targetJid,
-                    { video: buffer, caption: caption || (mode === "private" ? `🔓 *${BOT_NAME} VV2 Video*` : "") },
-                    sendOpts
-                  );
-                } else if (mediaInfo.type === "audio") {
-                  sent = await sock.sendMessage(
-                    targetJid,
-                    {
-                      audio: buffer,
-                      mimetype: mediaInfo.content?.mimetype || "audio/ogg; codecs=opus",
-                      ptt: Boolean(mediaInfo.content?.ptt ?? true),
-                    },
-                    sendOpts
-                  );
-                }
-                trackSentMessage(sent);
-              });
-
-              if (mode === "private" && targetJid !== remoteJid) {
-                await sendReply(sock, msg, "✅ *VV2* ඔබේ Inbox එකට යැව්වා!");
-              }
-            } catch (err) {
-              console.error("[VV2 ERROR]", err?.message || err);
-              await sendReply(
-                sock,
-                msg,
-                `❌ Media download කරන්න බැරි වුණා: ${err?.message || err}
-_(One-time media එක expired නම් හෝ phone එකෙන් දැනටමත් delete වෙලා නම් download කරන්න බැහැ.)_`
-              );
-            }
-            continue;
-          }
-
-          // .vvmode — Owner setting for VV2 default delivery mode (private / public)
-          if (cmd === "vvmode" || cmd === "setvv") {
-            if (!(await requireOwner())) continue;
-            const arg = args.toLowerCase();
-            if (["private", "p", "1", "inbox"].includes(arg)) {
-              cfg.vv_mode = "private";
-              saveConfig(cfg);
-              await sendReply(sock, msg, "✅ *VV2 Mode:* *Private (Inbox එකට) 👤*");
-            } else if (["public", "pub", "2", "here"].includes(arg)) {
-              cfg.vv_mode = "public";
-              saveConfig(cfg);
-              await sendReply(sock, msg, "✅ *VV2 Mode:* *Public (එතනම) 🌐*");
-            } else {
-              const cur = cfg.vv_mode === "public" ? "Public 🌐" : "Private (Inbox) 👤";
-              await sendReply(
-                sock,
-                msg,
-                `👁️ *VV2 Mode:* ${cur}\n1. \`${prefix}vvmode private\` — Inbox එකට\n2. \`${prefix}vvmode public\` — එතනම`
-              );
-            }
-            continue;
-          }
-
           // Owner-Only Settings Commands (+94764802314 ONLY)
           if (cmd === "setting" || cmd === "settings" || cmd === "set") {
             if (!(await requireOwner())) continue;
             if (!args) {
               setPendingState(stateKey, "setting");
-              await sendWithLogo(sock, msg, buildSettingsText(cfg));
+              const panelSent = await sendWithLogo(sock, msg, buildSettingsText(cfg));
+              registerSettingsPanel(panelSent, stateKey);
             } else {
               setPendingState(stateKey, "setting");
               const handled = await handlePendingReply(sock, msg, args, stateKey);
@@ -2097,6 +2016,35 @@ _(One-time media එක expired නම් හෝ phone එකෙන් දැන
                   `1. \`${prefix}react on\`\n2. \`${prefix}react off\`\n3. \`${prefix}setreact ❤️,👑\``
               );
             }
+            continue;
+          }
+
+          if (cmd === "reactmode" || cmd === "reactscope" || cmd === "autoreactmode") {
+            if (!(await requireOwner())) continue;
+            const keyMap = {
+              "1": "1",
+              inbox: "1",
+              dm: "1",
+              private: "1",
+              "2": "2",
+              groups: "2",
+              group: "2",
+              gc: "2",
+              "3": "3",
+              both: "3",
+              all: "3",
+              public: "3",
+            };
+            const mapped = keyMap[args.toLowerCase().trim()];
+            if (!mapped) {
+              setPendingState(stateKey, "reactscope");
+              await sendReply(sock, msg, buildReactScopeText(cfg));
+              continue;
+            }
+            const [val, label] = REACT_SCOPE_TYPES[mapped];
+            cfg.react_scope = val;
+            saveConfig(cfg);
+            await sendReply(sock, msg, `✅ *Auto React Mode* වෙනස් කළා: *${label}*`);
             continue;
           }
 
@@ -2188,6 +2136,7 @@ _(One-time media එක expired නම් හෝ phone එකෙන් දැන
             }
             GROUP_META_CACHE.clear();
             PENDING_STATE.clear();
+            SETTINGS_PANEL_IDS.clear();
             const oldSock = currentSock;
             currentSock = null;
             isConnected = false;
