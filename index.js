@@ -254,53 +254,73 @@ function formatPairCode(code) {
   return clean;
 }
 
+let cachedConfig = null;
+let memReactIndex = 0;
+let memOwnerReactIndex = 0;
+
+function normalizeConfig(raw) {
+  const merged = { ...DEFAULT_CONFIG, ...(raw || {}) };
+  merged.owner_number = OWNER_NUMBER;
+  if (!Array.isArray(merged.react_emojis) || merged.react_emojis.length === 0) {
+    merged.react_emojis = ["❤️", "👑"];
+  }
+  if (typeof merged.owner_react !== "boolean") {
+    merged.owner_react = true;
+  }
+  if (!Array.isArray(merged.owner_react_emojis) || merged.owner_react_emojis.length === 0) {
+    merged.owner_react_emojis = [OWNER_REACT_EMOJI];
+  }
+  if (!WORK_TYPE_LABELS[merged.work_type]) {
+    merged.work_type = "public";
+  }
+  if (merged.vv_mode !== "private" && merged.vv_mode !== "public") {
+    merged.vv_mode = "private";
+  }
+  if (!merged.auto_join_group) {
+    merged.auto_join_group = AUTO_JOIN_LINK;
+  }
+  if (!Array.isArray(merged.auto_joined_accounts)) {
+    merged.auto_joined_accounts = [];
+  }
+  return merged;
+}
+
 function loadConfig() {
+  if (cachedConfig) return { ...cachedConfig };
   try {
     if (!fs.existsSync(CONFIG_PATH)) {
-      saveConfig({ ...DEFAULT_CONFIG });
-      return { ...DEFAULT_CONFIG };
+      cachedConfig = normalizeConfig(DEFAULT_CONFIG);
+      saveConfig(cachedConfig);
+      return { ...cachedConfig };
     }
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
-    const merged = { ...DEFAULT_CONFIG, ...raw };
-    merged.owner_number = OWNER_NUMBER;
-    if (!Array.isArray(merged.react_emojis) || merged.react_emojis.length === 0) {
-      merged.react_emojis = ["❤️", "👑"];
-    }
-    if (typeof merged.owner_react !== "boolean") {
-      merged.owner_react = true;
-    }
-    if (!Array.isArray(merged.owner_react_emojis) || merged.owner_react_emojis.length === 0) {
-      merged.owner_react_emojis = [OWNER_REACT_EMOJI];
-    }
-    if (!WORK_TYPE_LABELS[merged.work_type]) {
-      merged.work_type = "public";
-    }
-    if (merged.vv_mode !== "private" && merged.vv_mode !== "public") {
-      merged.vv_mode = "private";
-    }
-    if (!merged.auto_join_group) {
-      merged.auto_join_group = AUTO_JOIN_LINK;
-    }
-    if (!Array.isArray(merged.auto_joined_accounts)) {
-      merged.auto_joined_accounts = [];
-    }
-    return merged;
+    cachedConfig = normalizeConfig(raw);
+    memReactIndex = Number(cachedConfig.react_index || 0);
+    memOwnerReactIndex = Number(cachedConfig.owner_react_index || 0);
+    return { ...cachedConfig };
   } catch {
     try {
       if (fs.existsSync(CONFIG_BACKUP_PATH)) {
         const bak = JSON.parse(fs.readFileSync(CONFIG_BACKUP_PATH, "utf-8"));
         console.log("[DB] Restored config from config.backup.json");
-        return { ...DEFAULT_CONFIG, ...bak };
+        cachedConfig = normalizeConfig(bak);
+        memReactIndex = Number(cachedConfig.react_index || 0);
+        memOwnerReactIndex = Number(cachedConfig.owner_react_index || 0);
+        return { ...cachedConfig };
       }
     } catch {}
-    return { ...DEFAULT_CONFIG };
+    cachedConfig = normalizeConfig(DEFAULT_CONFIG);
+    return { ...cachedConfig };
   }
 }
 
 function saveConfig(cfg) {
   try {
     ensureDirs();
-    const payload = JSON.stringify(cfg, null, 2);
+    cachedConfig = normalizeConfig(cfg);
+    memReactIndex = Number(cachedConfig.react_index || memReactIndex || 0);
+    memOwnerReactIndex = Number(cachedConfig.owner_react_index || memOwnerReactIndex || 0);
+    const payload = JSON.stringify(cachedConfig, null, 2);
     const tmpPath = `${CONFIG_PATH}.tmp`;
     fs.writeFileSync(tmpPath, payload, "utf-8");
     fs.renameSync(tmpPath, CONFIG_PATH);
@@ -314,10 +334,9 @@ function getNextReactEmoji() {
   const cfg = loadConfig();
   const emojis = cfg.react_emojis.map((e) => String(e).trim()).filter(Boolean);
   const list = emojis.length ? emojis : ["❤️", "👑"];
-  const idx = Number(cfg.react_index || 0) % list.length;
+  const idx = memReactIndex % list.length;
   const chosen = list[idx];
-  cfg.react_index = (idx + 1) % list.length;
-  saveConfig(cfg);
+  memReactIndex = (idx + 1) % list.length;
   return chosen;
 }
 
@@ -327,10 +346,9 @@ function getNextOwnerReactEmoji() {
     .map((e) => String(e).trim())
     .filter(Boolean);
   const list = emojis.length ? emojis : [OWNER_REACT_EMOJI];
-  const idx = Number(cfg.owner_react_index || 0) % list.length;
+  const idx = memOwnerReactIndex % list.length;
   const chosen = list[idx];
-  cfg.owner_react_index = (idx + 1) % list.length;
-  saveConfig(cfg);
+  memOwnerReactIndex = (idx + 1) % list.length;
   return chosen;
 }
 
